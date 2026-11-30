@@ -1,7 +1,7 @@
 # n8n Self-Hosted Stack
 
 [![CI](https://github.com/J-F3diV/n8n-self-hosted-stack/actions/workflows/ci.yml/badge.svg)](https://github.com/J-F3diV/n8n-self-hosted-stack/actions/workflows/ci.yml)
-[![n8n](https://img.shields.io/badge/n8n-2.49.7-EA4B71)](https://github.com/n8n-io/n8n/releases)
+[![n8n](https://img.shields.io/badge/n8n-2.49.8-EA4B71)](https://github.com/n8n-io/n8n/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 Self-hosted **n8n** on one server, set up the way you would run it for a client: **PostgreSQL**, automatic HTTPS with **Caddy**, **backups that are checked and actually restore**, and a **monitor for stuck executions**. CI boots the whole stack on every push and runs a weekly check.
