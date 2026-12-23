@@ -36,6 +36,8 @@ step "Monitor: PostgreSQL unavailable"
   work="$(mktemp -d)"
   receiver=""
   stopped=0
+  # Called by the EXIT trap below.
+  # shellcheck disable=SC2329
   cleanup() {
     if [[ -n "$receiver" ]]; then
       kill "$receiver" 2>/dev/null || true
