@@ -13,6 +13,8 @@ command -v openssl >/dev/null || { echo "openssl is required" >&2; exit 1; }
 
 domain="${1:-}"
 umask 077
+mkdir -p backups
+chmod 700 backups
 
 while IFS= read -r line || [[ -n "$line" ]]; do
   case "$line" in

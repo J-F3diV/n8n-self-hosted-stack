@@ -12,15 +12,25 @@ minutes="${1:-${STUCK_AFTER_MINUTES:-60}}"
 [[ "$minutes" =~ ^[0-9]+$ ]] || { echo "minutes must be an integer" >&2; exit 1; }
 
 problems=()
+status=2
+# If a check itself fails, the raw error goes to stderr only; the alert gets a short text.
 
 # 1. Container health
 for svc in postgres n8n; do
-  cid="$(compose ps -q "$svc")"
+  if ! cid="$(compose ps -q "$svc")"; then
+    problems+=("$svc: Docker compose ps failed")
+    status=1
+    continue
+  fi
   if [[ -z "$cid" ]]; then
     problems+=("$svc: container not running")
     continue
   fi
-  health="$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$cid")"
+  if ! health="$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$cid")"; then
+    problems+=("$svc: Docker inspect failed")
+    status=1
+    continue
+  fi
   [[ "$health" == "healthy" ]] || problems+=("$svc: health=$health")
 done
 
@@ -34,12 +44,10 @@ WHERE \"deletedAt\" IS NULL
 ORDER BY COALESCE(\"startedAt\", \"createdAt\")
 LIMIT 20;"
 
-if ! stuck="$(psql_n8n -At -F ' | ' -c "$query" 2>&1)"; then
-  echo "Query failed: $stuck" >&2
-  exit 1
-fi
-
-if [[ -n "$stuck" ]]; then
+if ! stuck="$(psql_n8n -At -F ' | ' -c "$query")"; then
+  problems+=("Query failed: could not check PostgreSQL executions")
+  status=1
+elif [[ -n "$stuck" ]]; then
   count="$(printf '%s\n' "$stuck" | wc -l | tr -d ' ')"
   problems+=("$count execution(s) in new/running for more than $minutes min (id | workflow | status | since):")
   while IFS= read -r row; do problems+=("  $row"); done <<< "$stuck"
@@ -50,7 +58,11 @@ if [[ ${#problems[@]} -eq 0 ]]; then
   exit 0
 fi
 
-report="n8n check on $(hostname) (${DOMAIN}):"
+if [[ $status == 1 ]]; then
+  report="n8n check failed on $(hostname) (${DOMAIN}):"
+else
+  report="n8n check on $(hostname) (${DOMAIN}):"
+fi
 for p in "${problems[@]}"; do report+=$'\n'"$p"; done
 echo "$report"
 
@@ -60,4 +72,4 @@ if [[ -n "${ALERT_WEBHOOK_URL:-}" ]]; then
   curl -fsS -m 10 -H 'Content-Type: application/json' -d "$payload" "$ALERT_WEBHOOK_URL" > /dev/null \
     || log "WARNING: alert webhook failed"
 fi
-exit 2
+exit "$status"
