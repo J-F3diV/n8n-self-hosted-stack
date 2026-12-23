@@ -4,7 +4,9 @@
 [![n8n](https://img.shields.io/badge/n8n-2.50.7-EA4B71)](https://github.com/n8n-io/n8n/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-Self-hosted **n8n** on one server, set up the way you would run it for a client: **PostgreSQL**, automatic HTTPS with **Caddy**, **backups that are checked and actually restore**, and a **monitor for stuck executions**. CI boots the whole stack on every push and runs a weekly check.
+Self-hosted **n8n** on one server, with **PostgreSQL**, HTTPS through **Caddy**, backups and a **monitor for stuck executions**. It helps you avoid untested backups, executions that hang unnoticed and manual certificate work.
+
+Tested in CI: the full stack starts, a deliberately created stuck execution is found, and a deleted record comes back from a backup. This runs on pushes to main, on pull requests and weekly. See [What CI verifies](#what-ci-verifies) and [`tests/smoke.sh`](tests/smoke.sh).
 
 ```mermaid
 flowchart LR
@@ -12,28 +14,30 @@ flowchart LR
     C -->|/metrics blocked| X((404))
     C --> N[n8n]
     N --> P[(PostgreSQL)]
-    B[backup.sh] -. pg_dump + data dir .-> P
-    M[check-stuck-executions.sh] -. health + SQL .-> P
-    M -. alert .-> W[Slack / Discord webhook]
+    B[backup.sh] -. pg_dump .-> P
+    B -. data dir .-> N
+    M[check-stuck-executions.sh] -. health .-> N
+    M -. health + SQL .-> P
+    M -. optional alert .-> W[Slack / Discord webhook]
 ```
 
 ## Why this exists
 
-The default `docker run` setup works fine for a demo. In production you usually run into these problems:
+The default `docker run` setup works fine for a demo. In production you can run into these problems:
 
 | Problem | What this stack does |
 |---|---|
-| SQLite locks and grows forever | PostgreSQL, execution pruning enabled (14 days / 10k rows) |
-| Manual certificates, mixed-content webhooks | Caddy with Let's Encrypt; `WEBHOOK_URL`, `N8N_PROXY_HOPS` set correctly |
-| Lost encryption key → credentials can't be decrypted | Key generated once in `.env`, backup procedure points to it explicitly |
-| Backups nobody ever tested | `pg_dump` is verified with `pg_restore --list`; CI runs a full **backup → restore** round trip |
-| Executions stuck in "running" after a crash or OOM | `check-stuck-executions.sh` finds them in the DB and alerts |
+| n8n uses SQLite by default | PostgreSQL instead; execution pruning limits are visible in `.env` (14 days / 10k rows, same as the n8n defaults) |
+| Manual certificates, mixed-content webhooks | Caddy with automatic HTTPS; `WEBHOOK_URL`, `N8N_PROXY_HOPS` set correctly |
+| Lost encryption key → credentials can't be decrypted | Key generated once in `.env`; `init-env.sh` and Quick start remind you to save it separately |
+| Backups nobody ever tested | `pg_dump` is verified with `pg_restore --list`; CI deletes one test record and restores it from a backup |
+| Executions stuck in "running" after a crash or OOM | `check-stuck-executions.sh` finds them in the DB and can send an alert to a webhook |
 | `/metrics` reachable from the internet | Blocked in Caddy, available on the internal network for Prometheus |
-| Surprise breaking upgrades | All image versions pinned; weekly CI run |
+| Surprise breaking upgrades | n8n pinned to an exact version; PostgreSQL and Caddy use the 17 and 2.11 image tags, so they still get smaller updates; weekly CI run |
 
 ## Quick start
 
-Requirements: a Linux server with Docker Engine + Compose v2, ports 80/443 open, and a DNS record for your domain pointing to the server.
+Requirements: a Linux server with Docker Engine + Compose v2, Git, Bash, OpenSSL, ports 80/443 open, and a DNS record for your domain pointing to the server. `curl` and Python 3 are needed only for webhook alerts (without Python 3, a shortened message is sent).
 
 ```sh
 git clone https://github.com/J-F3diV/n8n-self-hosted-stack.git
@@ -61,6 +65,8 @@ This writes to `./backups/`:
 - `n8n-data-<ts>.tar.gz`: the n8n data directory (config, binary data);
 - `n8n-<ts>.SHA256SUMS`: checksums.
 
+**Keep the data archive private.** n8n stores a copy of the encryption key in its data directory, so the archive contains it too.
+
 Backups older than `BACKUP_RETENTION_DAYS` (default 14) are removed. Copy `./backups` off the server, e.g. with restic, rclone or your provider's snapshots.
 
 Restore (**replaces the current database**):
@@ -69,6 +75,8 @@ Restore (**replaces the current database**):
 ./scripts/restore.sh --yes backups/n8n-db-<ts>.dump backups/n8n-data-<ts>.tar.gz
 ```
 
+n8n is stopped during the restore; replace `<ts>` with the timestamp from the backup file name.
+
 ### Monitoring stuck executions
 
 ```sh
@@ -76,11 +84,17 @@ Restore (**replaces the current database**):
 ./scripts/check-stuck-executions.sh 15     # custom threshold in minutes
 ```
 
-It checks container health and lists executions in `new`/`running` older than the threshold. Exit codes: `0` healthy, `2` problems found, `1` check failed. If `ALERT_WEBHOOK_URL` is set, the report is also posted there (Slack/Discord/Mattermost-compatible).
+It checks the health of the n8n and PostgreSQL containers (not Caddy) and lists up to 20 of the oldest executions in `new`/`running` older than the threshold. Exit codes: `0` healthy, `2` problems found, `1` check failed. If `ALERT_WEBHOOK_URL` is set, the report is also posted there (Slack/Discord/Mattermost-compatible). If PostgreSQL is unavailable, the script exits with code `1` and sends no webhook.
 
 > Note: `new` executions can also be waiting legitimately behind `N8N_CONCURRENCY_PRODUCTION_LIMIT`. Set the threshold above your longest expected queue time.
 
 ### Cron example
+
+A fresh clone has no `backups/` folder, so the first cron run can't open the log and no backup is made. Create the folder first, inside the repository folder:
+
+```sh
+mkdir -p backups
+```
 
 ```cron
 # daily backup at 03:15, health check every 10 minutes
@@ -88,7 +102,7 @@ It checks container health and lists executions in `new`/`running` older than th
 */10 * * * * cd /opt/n8n-self-hosted-stack && ./scripts/check-stuck-executions.sh > /dev/null
 ```
 
-The monitor runs on the host, outside n8n, so it keeps working even when n8n itself is down.
+The monitor runs on the host, outside n8n, so it keeps working even when n8n itself is down. It still needs Docker and PostgreSQL. The cron line discards its stdout, so the report reaches you only if `ALERT_WEBHOOK_URL` is set.
 
 ### Upgrades
 
@@ -99,26 +113,27 @@ The monitor runs on the host, outside n8n, so it keeps working even when n8n its
 
 ## What CI verifies
 
-On every push, pull request, and once a week, [`tests/smoke.sh`](tests/smoke.sh) runs on a clean GitHub runner and checks:
+On every push to main, on pull requests, and once a week, [`tests/smoke.sh`](tests/smoke.sh) runs on a clean GitHub runner and checks:
 
 - the full stack starts and becomes healthy (`docker compose up --wait`);
-- n8n answers through Caddy over HTTPS, and the editor UI is served;
+- n8n answers through Caddy over HTTPS, and the editor's HTML page is served;
 - `/metrics` returns 404 from outside;
 - the monitor passes on a fresh stack and **detects a synthetic stuck execution** (exit code 2, execution listed);
-- backup is created, the database is changed, and **restore brings the original data back**, with n8n healthy afterwards.
+- a backup is created, one test record is deleted, and **restore brings it back**, with n8n healthy afterwards.
 
 Scripts are linted with `shellcheck`, and the compose file is validated.
 
-Not covered: queue mode (Redis + workers), external task runners, multi-node HA. This stack is meant for single-server installs, which covers most small teams.
+Not covered: queue mode (Redis + workers), external task runners, multi-node HA, upgrades between n8n versions, public certificate issuance, delivery to a real Slack/Discord. This stack is meant for single-server installs.
 
 ## Configuration reference
 
-All settings live in `.env` (see [`.env.example`](.env.example)):
+The main settings live in `.env` (see [`.env.example`](.env.example)). Ports and headers are set in `docker-compose.yml` and `Caddyfile`.
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `DOMAIN` | — | Public hostname |
-| `N8N_VERSION` / `POSTGRES_VERSION` / `CADDY_VERSION` | pinned | Image versions |
+| `DOMAIN` | `n8n.example.com` | Public hostname; `init-env.sh` replaces it with its argument |
+| `N8N_VERSION` / `POSTGRES_VERSION` / `CADDY_VERSION` | `2.50.7` / `17` / `2.11` | Image versions |
+| `POSTGRES_USER` / `POSTGRES_DB` / `POSTGRES_PASSWORD` | `n8n` / `n8n` / generated | Database access |
 | `TIMEZONE` | `Europe/Berlin` | Schedule trigger timezone |
 | `N8N_ENCRYPTION_KEY` | generated | Credential encryption |
 | `EXECUTIONS_DATA_MAX_AGE` | `336` h | Prune executions older than this |
