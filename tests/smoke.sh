@@ -31,6 +31,61 @@ code="$(curl -sk -o /dev/null -w '%{http_code}' https://localhost/metrics)"
 step "Monitor: healthy stack"
 ./scripts/check-stuck-executions.sh 1 || fail "monitor reported problems on a fresh stack"
 
+step "Monitor: PostgreSQL unavailable"
+(
+  work="$(mktemp -d)"
+  receiver=""
+  stopped=0
+  cleanup() {
+    if [[ -n "$receiver" ]]; then
+      kill "$receiver" 2>/dev/null || true
+      wait "$receiver" 2>/dev/null || true
+    fi
+    rm -rf "$work"
+    if [[ $stopped == 1 ]]; then
+      docker compose up -d --wait --wait-timeout 300
+    fi
+  }
+  trap cleanup EXIT
+  python3 - "$work" <<'PY' &
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+import json, sys
+
+work = Path(sys.argv[1])
+class Receiver(BaseHTTPRequestHandler):
+    def do_POST(self):
+        alert = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        (work / "alert").write_text(alert["text"])
+        self.send_response(204)
+        self.end_headers()
+
+with HTTPServer(("127.0.0.1", 0), Receiver) as server:
+    (work / "port").write_text(str(server.server_port))
+    server.serve_forever()
+PY
+  receiver=$!
+  for ((i=0; i<100; i++)); do
+    [[ -s "$work/port" ]] && break
+    sleep 0.1
+  done
+  [[ -s "$work/port" ]] || fail "webhook receiver did not start"
+
+  # lib.sh reads .env, so override the URL only in a temporary copy.
+  cp -R scripts .env "$work/"
+  printf '\nALERT_WEBHOOK_URL=http://127.0.0.1:%s/\n' "$(cat "$work/port")" >> "$work/.env"
+  stopped=1
+  docker compose stop postgres
+  rc=0
+  COMPOSE_FILE="$PWD/docker-compose.yml" no_proxy=127.0.0.1 \
+    "$work/scripts/check-stuck-executions.sh" 60 || rc=$?
+  [[ $rc -eq 1 ]] || fail "monitor exit code $rc, expected 1"
+  grep -q 'postgres: container not running' "$work/alert" || fail "missing PostgreSQL alert"
+  grep -q 'Query failed' "$work/alert" || fail "missing query failure"
+  docker compose up -d --wait --wait-timeout 300
+  stopped=0
+)
+
 step "Monitor: detects a stuck execution"
 # Import a real (empty, inactive) workflow via the n8n CLI so foreign keys hold,
 # then add a synthetic execution that has been "running" for 3 hours.

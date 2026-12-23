@@ -84,25 +84,19 @@ n8n is stopped during the restore; replace `<ts>` with the timestamp from the ba
 ./scripts/check-stuck-executions.sh 15     # custom threshold in minutes
 ```
 
-It checks the health of the n8n and PostgreSQL containers (not Caddy) and lists up to 20 of the oldest executions in `new`/`running` older than the threshold. Exit codes: `0` healthy, `2` problems found, `1` check failed. If `ALERT_WEBHOOK_URL` is set, the report is also posted there (Slack/Discord/Mattermost-compatible). If PostgreSQL is unavailable, the script exits with code `1` and sends no webhook.
+It checks the health of the n8n and PostgreSQL containers (not Caddy) and lists up to 20 of the oldest executions in `new`/`running` older than the threshold. Exit codes: `0` healthy, `2` problems found, `1` check failed (even if other problems were found). The monitor prints the report and, if `ALERT_WEBHOOK_URL` is set, sends it to the webhook (Slack/Discord/Mattermost-compatible). A failed webhook does not change the exit code.
 
 > Note: `new` executions can also be waiting legitimately behind `N8N_CONCURRENCY_PRODUCTION_LIMIT`. Set the threshold above your longest expected queue time.
 
 ### Cron example
 
-A fresh clone has no `backups/` folder, so the first cron run can't open the log and no backup is made. Create the folder first, inside the repository folder:
-
-```sh
-mkdir -p backups
-```
-
 ```cron
 # daily backup at 03:15, health check every 10 minutes
-15 3 * * *  cd /opt/n8n-self-hosted-stack && ./scripts/backup.sh >> backups/backup.log 2>&1
+15 3 * * *  cd /opt/n8n-self-hosted-stack && mkdir -p backups && ./scripts/backup.sh >> backups/backup.log 2>&1
 */10 * * * * cd /opt/n8n-self-hosted-stack && ./scripts/check-stuck-executions.sh > /dev/null
 ```
 
-The monitor runs on the host, outside n8n, so it keeps working even when n8n itself is down. It still needs Docker and PostgreSQL. The cron line discards its stdout, so the report reaches you only if `ALERT_WEBHOOK_URL` is set.
+The monitor runs on the host, outside n8n, so it keeps working even when n8n itself is down. If Docker or PostgreSQL is unavailable, the report includes the failed check and any other problems found. The cron line discards its stdout, so the report reaches you only if `ALERT_WEBHOOK_URL` is set.
 
 ### Upgrades
 
@@ -113,12 +107,15 @@ The monitor runs on the host, outside n8n, so it keeps working even when n8n its
 
 ## What CI verifies
 
+[`tests/monitor.test.sh`](tests/monitor.test.sh) checks monitor reports, exit codes, webhook delivery and the backup cron command without Docker or network access.
+
 On every push to main, on pull requests, and once a week, [`tests/smoke.sh`](tests/smoke.sh) runs on a clean GitHub runner and checks:
 
 - the full stack starts and becomes healthy (`docker compose up --wait`);
 - n8n answers through Caddy over HTTPS, and the editor's HTML page is served;
 - `/metrics` returns 404 from outside;
 - the monitor passes on a fresh stack and **detects a synthetic stuck execution** (exit code 2, execution listed);
+- stopping PostgreSQL makes the monitor exit with code 1 and send an alert to a local webhook;
 - a backup is created, one test record is deleted, and **restore brings it back**, with n8n healthy afterwards.
 
 Scripts are linted with `shellcheck`, and the compose file is validated.
